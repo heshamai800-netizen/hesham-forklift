@@ -10,3 +10,14 @@ button:disabled{opacity:.68}
 button.primary{background:#008b80}button.primary:hover{background:#006e65}
 button.danger{background:#c43c4d}button.warning{background:#d8891a;color:#fff}
 @media(max-width:700px){.brand-image{width:44px;height:44px}.brand strong{font-size:16px}.brand small{font-size:9px}}
+
+/* V11 live video */
+.live-picks{display:flex;gap:12px;flex-wrap:wrap}.live-picks label{margin:0}
+.live-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.live-tile{border:1px solid #dae5ec;border-radius:12px;overflow:hidden;background:#f7fafb}
+.live-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding:6px 10px}
+.live-head strong{margin-right:auto}
+.live-tile video{display:block;width:100%;aspect-ratio:16/9;background:#102c46;object-fit:contain}
+.live-tile.off video{opacity:.25}
+.live-grid.has-solo .live-tile{display:none}.live-grid.has-solo .live-tile.solo{display:block;grid-column:1/-1}
+@media(max-width:700px){.live-grid{grid-template-columns:1fr}}

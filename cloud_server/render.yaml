@@ -16,3 +16,6 @@ services:
         sync: false
       - key: LICENSE_KEY_PEPPER
         sync: false
+# Optional, set in the Render Dashboard (see V11_RELEASE_NOTES.md):
+#   REDIS_URL        required before running more than one worker or instance
+#   TURN_URLS, TURN_SECRET (or TURN_USERNAME + TURN_PASSWORD), STUN_URLS   live video

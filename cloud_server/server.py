@@ -7,12 +7,15 @@ from typing import Optional, Literal
 from cryptography.fernet import Fernet
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, JSONResponse
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, ForeignKey, UniqueConstraint, Text, LargeBinary, Float, select, func, Index
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session, defer
+from sqlalchemy import text as sql_text
+import relay as relay_module
+import webrtc as webrtc_module
 
 # Local development may use SQLite. Render production MUST have a persistent
 # PostgreSQL database, otherwise redeploys silently erase credentials/licenses.
@@ -202,12 +205,18 @@ PERF_INDEXES = [
 ]
 @asynccontextmanager
 async def lifespan(app):
- Base.metadata.create_all(engine)
- for index in PERF_INDEXES:
-  index.create(engine, checkfirst=True)
+ with engine.begin() as conn:
+  if engine.dialect.name=="postgresql":conn.execute(sql_text("SELECT pg_advisory_xact_lock(8712346)"))
+  Base.metadata.create_all(conn)
+  for index in PERF_INDEXES:
+   index.create(conn, checkfirst=True)
  yield
-app=FastAPI(title="HESHAM VT-7A Cloud Control",version="1.0",lifespan=lifespan)
+app=FastAPI(title="HESHAM VT-7A Cloud Control",version="11.0",lifespan=lifespan)
 def now():return dt.datetime.now(dt.timezone.utc)
+def now_ms():return int(now().timestamp()*1000)
+RELAY=relay_module.create_relay()
+@app.exception_handler(relay_module.RelayError)
+def relay_error(request,exc):return JSONResponse({"detail":exc.detail},status_code=exc.status)
 def safe_ts(ts):
  if ts is None:return now()
  t=dt.datetime.fromtimestamp(ts/1000,dt.timezone.utc)
@@ -458,6 +467,7 @@ def root_delete_tablet(tablet_id:str,body:RootDeleteConfirmation,db:Session=Depe
  if not t:raise HTTPException(404,"Tablet not found")
  # Explicitly delete all dependent data before the parent, respecting PostgreSQL foreign keys.
  # Never silently reset or recreate the database.
+ db.query(LiveSession).filter(LiveSession.tablet_id==tablet_id).delete(synchronize_session=False)
  db.query(AuthorizedContact).filter(AuthorizedContact.tablet_id==tablet_id).delete(synchronize_session=False)
  db.query(FleetLink).filter(FleetLink.tablet_id==tablet_id).delete(synchronize_session=False)
  db.query(LoginToken).filter(LoginToken.tablet_id==tablet_id).delete(synchronize_session=False)
@@ -487,11 +497,11 @@ def activate(body:Activation,db:Session=Depends(session)):
   token="HSD."+t.id+"."+secrets.token_urlsafe(48)
   t.device_session_digest=digest(token)
   t.device_session_until=t.expires_at
- return {"tablet_id":t.id,"device_token":token,"expires_at":iso(t.expires_at)}
+ return {"tablet_id":t.id,"device_token":token,"expires_at":iso(t.expires_at),"server_time_ms":now_ms()}
 @app.get("/api/v1/device/license")
 def license_info(tid=Depends(device_guard),db:Session=Depends(session)):
  t=db.get(Tablet,tid)
- return {"active":True,"tablet_id":tid,"expires_at":iso(t.expires_at),"grace_until":iso(t.expires_at+LICENSE_GRACE),"in_grace":t.expires_at.replace(tzinfo=dt.timezone.utc)<=now(),"config_version":t.config_version}
+ return {"active":True,"tablet_id":tid,"expires_at":iso(t.expires_at),"grace_until":iso(t.expires_at+LICENSE_GRACE),"in_grace":t.expires_at.replace(tzinfo=dt.timezone.utc)<=now(),"config_version":t.config_version,"server_time_ms":now_ms()}
 @app.post("/api/v1/device/login")
 def login(payload:Login,tid=Depends(device_guard),db:Session=Depends(session)):
  # Never silently fall back to a local password.
@@ -665,7 +675,6 @@ def remove_checklist_item(item_id:int,ctx=Depends(admin_guard),db:Session=Depend
 # ------------------------------------------------------------------
 # Remote admin/mobile API. Remote tokens are separate from device credentials.
 # ------------------------------------------------------------------
-REMOTE_LOGIN_FAILURES={}
 class RemoteLogin(BaseModel):
  tablet_id:str=Field(pattern=r"^[0-9]{4}$")
  username:str=Field(min_length=2,max_length=64)
@@ -702,16 +711,15 @@ def remote_guard(auth:str=Depends(get_bearer),tablet_scope:str=Header(default=""
 def remote_login(body:RemoteLogin,request:Request,db:Session=Depends(session)):
  if not valid_tablet(body.tablet_id):raise HTTPException(422,"Invalid Tablet ID")
  remote_key=(body.tablet_id,body.username.strip(),request.client.host if request.client else "unknown")
- attempts,previous=REMOTE_LOGIN_FAILURES.get(remote_key,(0,0))
- if attempts>=6 and time.time()-previous<300:
+ if RELAY.failures(remote_key)>=6:
   raise HTTPException(429,"Too many attempts; retry later")
  t=db.get(Tablet,body.tablet_id);check_tablet(t)
  account=db.scalar(select(Account).where(Account.tablet_id==t.id,Account.username==body.username.strip(),
                  Account.role=="admin",Account.enabled==True))
  if not account or not verify_pw(body.password,account):
-  REMOTE_LOGIN_FAILURES[remote_key]=(attempts+1,time.time())
+  RELAY.fail(remote_key)
   raise HTTPException(401,"Invalid tablet or credentials")
- REMOTE_LOGIN_FAILURES.pop(remote_key,None)
+ RELAY.clear(remote_key)
  token="HSR."+t.id+"."+secrets.token_urlsafe(40)
  db.add(LoginToken(tablet_id=t.id,account_id=account.id,token_digest=digest(token),
                    expires_at=now()+dt.timedelta(hours=8)))
@@ -946,7 +954,7 @@ def remote_page():
 def remote_asset(name:str):
  from pathlib import Path
  from fastapi.responses import FileResponse
- if name not in ('remote.js','remote.css','hesham-logo.png'):raise HTTPException(404)
+ if name not in ('remote.js','remote_live.js','remote.css','hesham-logo.png'):raise HTTPException(404)
  return FileResponse(Path(__file__).parent/name, media_type='application/javascript' if name.endswith('.js') else ('image/png' if name.endswith('.png') else 'text/css'), headers={'X-Content-Type-Options':'nosniff'})
 
 
@@ -1015,23 +1023,11 @@ def issue_fleet_token(db,owner):
  db.add(FleetSession(owner_id=owner.id,token_digest=digest(token),expires_at=now()+dt.timedelta(hours=8)))
  return {"session_token":token,"username":owner.username,"expires_in_seconds":28800}
 
-# Global process-local first-line throttle for credential verification. In a multi-instance
-# deployment replace with Redis/shared atomic limits at the ingress layer.
-FLEET_AUTH_ATTEMPTS={}
+# Failed-credential throttle, shared by all workers when REDIS_URL is configured.
 def check_fleet_auth_rate(key:str):
- stamp=time.monotonic()
- with FLEET_AUTH_LOCK:
-  failures=[at for at in FLEET_AUTH_ATTEMPTS.get(key,[]) if stamp-at<300]
-  FLEET_AUTH_ATTEMPTS[key]=failures
-  if len(failures)>=6:
-   raise HTTPException(429,"Too many failed attempts. Try again later")
-def record_fleet_auth_failure(key:str):
- with FLEET_AUTH_LOCK:
-  FLEET_AUTH_ATTEMPTS.setdefault(key,[]).append(time.monotonic())
-def clear_fleet_auth_failures(key:str):
- with FLEET_AUTH_LOCK:
-  FLEET_AUTH_ATTEMPTS.pop(key,None)
-FLEET_AUTH_LOCK=threading.Lock()
+ if RELAY.failures(key)>=6:raise HTTPException(429,"Too many failed attempts. Try again later")
+def record_fleet_auth_failure(key:str):RELAY.fail(key)
+def clear_fleet_auth_failures(key:str):RELAY.clear(key)
 
 @app.post('/api/v1/fleet/register')
 def fleet_register(body:FleetEnroll,request:Request,db:Session=Depends(session)):
@@ -1053,13 +1049,12 @@ def fleet_register(body:FleetEnroll,request:Request,db:Session=Depends(session))
 @app.post('/api/v1/fleet/login')
 def fleet_login(body:FleetCredentials,request:Request,db:Session=Depends(session)):
  key=('fleet',body.username,request.client.host if request.client else 'unknown')
- count,previous=REMOTE_LOGIN_FAILURES.get(key,(0,0))
- if count>=6 and time.time()-previous<300:raise HTTPException(429,"Too many login attempts")
+ if RELAY.failures(key)>=6:raise HTTPException(429,"Too many login attempts")
  owner=db.scalar(select(FleetOwner).where(FleetOwner.username==body.username))
  if not owner or not verify_pw(body.password,owner):
-  REMOTE_LOGIN_FAILURES[key]=(count+1,time.time())
+  RELAY.fail(key)
   raise HTTPException(401,"Invalid fleet credentials")
- REMOTE_LOGIN_FAILURES.pop(key,None)
+ RELAY.clear(key)
  return issue_fleet_token(db,owner)
 
 @app.post('/api/v1/fleet/link')
@@ -1194,10 +1189,9 @@ def remote_command(body:RemoteCommandInput,ctx=Depends(remote_guard),db:Session=
   args={}
  elif body.action=='deliver_evidence':
   if not body.media_id or not body.kind:raise HTTPException(422,"Evidence selection required")
-  with EVIDENCE_LOCK:
-   meta=db.get(EvidenceMetadata,body.media_id)
-   if not meta or meta.tablet_id!=ctx[0] or meta.kind!=body.kind:
-    raise HTTPException(404,"Evidence not registered for this forklift.")
+  meta=db.get(EvidenceMetadata,body.media_id)
+  if not meta or meta.tablet_id!=ctx[0] or meta.kind!=body.kind:
+   raise HTTPException(404,"Evidence not registered for this forklift.")
   args={'media_id':body.media_id,'kind':body.kind}
  else:
   if body.camera is None:raise HTTPException(422,"Camera number required")
@@ -1236,61 +1230,14 @@ class SnapshotUpload(BaseModel):
  camera:int=Field(ge=1,le=4)
  jpeg_base64:str=Field(min_length=8,max_length=160000)
 
-# V10.2: Optional Redis-only, short-lived multi-worker snapshot cache.
-# Redis keys expire automatically; no media is stored in Postgres or persistent files.
-# Production: use a dedicated Redis with persistence (AOF/RDB) DISABLED and TLS.
-# Without Redis, single-process in-memory fallback is used for local testing only.
-SNAPSHOT_CACHE={}
-SNAPSHOT_CACHE_LOCK=threading.RLock()
-SNAPSHOT_CACHE_TTL=120.0
-VIOLATION_IMAGE_CACHE={}
-REDIS_URL=os.getenv('HESHTAB_TRANSIENT_REDIS_URL','').strip()
-REDIS_PREFIX='heshtab:ephemeral:v1:'
-REDIS_CLIENT=None
-if REDIS_URL:
- try:
-  import redis
-  REDIS_CLIENT=redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2, socket_timeout=3,
-                                   health_check_interval=30, decode_responses=False)
-  REDIS_CLIENT.ping()
- except Exception as ex:
-  raise RuntimeError('HESHTAB_TRANSIENT_REDIS_URL configured but unavailable') from ex
-
-def _cache_key(kind,tablet_id,identity):
- # Tablet IDs and media keys must not be used directly as Redis key components.
- digest=hashlib.sha256(f'{kind}:{tablet_id}:{identity}'.encode('utf-8')).hexdigest()
- return REDIS_PREFIX+digest
-
-def _put_frame(kind,tablet_id,identity,frame):
- if REDIS_CLIENT is not None:
-  REDIS_CLIENT.setex(_cache_key(kind,tablet_id,identity), int(SNAPSHOT_CACHE_TTL),frame)
-  return
- with SNAPSHOT_CACHE_LOCK:
-  cache=SNAPSHOT_CACHE if kind=='live' else VIOLATION_IMAGE_CACHE
-  if len(cache)>=64:
-   expired=[key for key,row in cache.items() if time.monotonic()-row[1]>SNAPSHOT_CACHE_TTL]
-   for key in expired:cache.pop(key,None)
-   while len(cache)>=64:cache.pop(next(iter(cache)))
-  cache[(tablet_id,identity)]=(frame,time.monotonic(),now())
-
-def _get_frame(kind,tablet_id,identity):
- if REDIS_CLIENT is not None:
-  return REDIS_CLIENT.get(_cache_key(kind,tablet_id,identity))
- with SNAPSHOT_CACHE_LOCK:
-  cache=SNAPSHOT_CACHE if kind=='live' else VIOLATION_IMAGE_CACHE
-  row=cache.get((tablet_id,identity))
-  if row is None:return None
-  if time.monotonic()-row[1]>SNAPSHOT_CACHE_TTL:
-   cache.pop((tablet_id,identity),None)
-   return None
-  return row[0]
+# V10: transient bounded snapshot relay. NOT a database or object-storage copy.
+SNAPSHOT_CACHE_TTL=120
 
 def put_transient_snapshot(tablet_id,camera,frame):
- _put_frame('live',tablet_id,camera,frame)
+ RELAY.put_blob(f"snap:{tablet_id}:{camera}",frame,{"at":iso(now())},SNAPSHOT_CACHE_TTL)
 
 def get_transient_snapshot(tablet_id,camera):
- frame=_get_frame('live',tablet_id,camera)
- return (frame,None,now()) if frame is not None else None
+ return RELAY.get_blob(f"snap:{tablet_id}:{camera}")
 
 @app.post('/api/v1/device/snapshot')
 def device_snapshot(body:SnapshotUpload,tid=Depends(device_guard),db:Session=Depends(session)):
@@ -1299,7 +1246,7 @@ def device_snapshot(body:SnapshotUpload,tid=Depends(device_guard),db:Session=Dep
  if len(frame)>120000 or len(frame)<40 or not frame.startswith(b'\xff\xd8\xff') or not frame.endswith(b'\xff\xd9'):
   raise HTTPException(422,"JPEG invalid or over 120KB")
  put_transient_snapshot(tid,body.camera,frame)
- return {'ok':True,'camera':body.camera,'captured_at':iso(now()),'storage':'transient-redis' if REDIS_CLIENT is not None else 'transient-memory'}
+ return {'ok':True,'camera':body.camera,'captured_at':iso(now()),'storage':'transient-memory'}
 
 # V10: violation metadata is retained, while JPEG evidence remains on the tablet SD card.
 # Never expose frame bytes on public unauthenticated URLs.
@@ -1320,7 +1267,7 @@ def upload_violation_snapshot(body:ViolationSnapshotUpload,tid=Depends(device_gu
  except (ValueError,binascii.Error):raise HTTPException(422,"Invalid JPEG")
  if not (40<=len(frame)<=450000 and frame[:3]==b'\xff\xd8\xff' and frame[-2:]==b'\xff\xd9'):
   raise HTTPException(422,"JPEG invalid or too large")
- _put_frame('violation',tid,body.media_id,frame)
+ RELAY.put_blob(f"violation:{tid}:{body.media_id}",frame,{},SNAPSHOT_CACHE_TTL)
  existing=db.get(ViolationSnapshot,body.media_id)
  if existing:
   if existing.tablet_id!=tid:raise HTTPException(409,"Media ID belongs to another device")
@@ -1350,7 +1297,8 @@ def remote_violation_snapshots(day:str='',driver:str='',limit:int=50,ctx=Depends
 def remote_violation_snapshot(media_id:str,ctx=Depends(remote_guard),db:Session=Depends(session)):
  row=db.get(ViolationSnapshot,media_id)
  if not row or row.tablet_id!=ctx[0]:raise HTTPException(404,'Snapshot unavailable')
- frame=_get_frame('violation',ctx[0],media_id) or row.frame
+ fresh=RELAY.get_blob(f"violation:{ctx[0]}:{media_id}")
+ frame=fresh[1] if fresh else row.frame
  if not frame:raise HTTPException(410,'Open this snapshot from Violation Evidence while the forklift is online')
  return {'id':row.media_id,'event':row.event,'driver':row.driver_id,'camera':row.camera,
   'at':iso(row.captured_at),'jpeg_base64':base64.b64encode(frame).decode('ascii')}
@@ -1360,25 +1308,14 @@ def remote_snapshot(camera:int,ctx=Depends(remote_guard)):
  if camera<1 or camera>4:raise HTTPException(422,"Camera number 1..4")
  row=get_transient_snapshot(ctx[0],camera)
  if row is None:raise HTTPException(404,"No recent on-demand frame: request fresh snapshot; tablet must be online")
- frame,_,captured_at=row
- return {'camera':camera,'captured_at':iso(captured_at),'jpeg_base64':base64.b64encode(frame).decode('ascii'),'storage':'transient-redis' if REDIS_CLIENT is not None else 'transient-memory'}
+ meta,frame=row
+ return {'camera':camera,'captured_at':meta['at'],'jpeg_base64':base64.b64encode(frame).decode('ascii'),'storage':'transient-memory'}
 
 
 
-# On-demand media relay. All bytes are transient process memory and expire rapidly.
-# Single worker recommended; no Redis or object storage used. Loss on deploy is expected.
-EVIDENCE_LOCK=threading.RLock()
-EVIDENCE_LISTS={}
-EVIDENCE_TRANSFERS={}
+# On-demand media relay. Bytes are transient (Redis TTL or process memory) and
+# never written to PostgreSQL.
 EVIDENCE_MAX_BYTES=48*1024*1024
-EVIDENCE_TTL=20*60
-
-def evidence_gc():
- current=time.monotonic()
- for key,row in list(EVIDENCE_TRANSFERS.items()):
-  if current-row['touched']>EVIDENCE_TTL: EVIDENCE_TRANSFERS.pop(key,None)
- for tid,row in list(EVIDENCE_LISTS.items()):
-  if current-row['touched']>3600:EVIDENCE_LISTS.pop(tid,None)
 
 class EvidenceItem(BaseModel):
  id:str=Field(pattern=r'^[a-f0-9]{32}v?$')
@@ -1411,9 +1348,6 @@ def device_evidence_catalog(data:EvidenceCatalog,tid=Depends(device_guard),db:Se
   row.event=item.event
   row.last_synced=now()
  db.flush()
- with EVIDENCE_LOCK:
-  evidence_gc()
-  EVIDENCE_LISTS[tid]={'items':[i.model_dump() for i in data.items], 'touched':time.monotonic()}
  return {'ok':True,'count':len(data.items)}
 
 @app.get('/api/v1/remote/evidence')
@@ -1433,14 +1367,10 @@ class EvidenceBegin(BaseModel):
 @app.post('/api/v1/device/evidence/{media_id}/begin')
 def evidence_begin(media_id:str,body:EvidenceBegin,tid=Depends(device_guard),db:Session=Depends(session)):
  if not re.fullmatch(r'[a-f0-9]{32}v?',media_id):raise HTTPException(404,'Invalid media ID')
- with EVIDENCE_LOCK:
-  evidence_gc()
-  listed=db.get(EvidenceMetadata,media_id)
-  if not listed or listed.tablet_id!=tid or listed.kind!=body.kind:
-   raise HTTPException(403,'Media not registered by this device')
-  if len(EVIDENCE_TRANSFERS)>=2 and (tid,media_id) not in EVIDENCE_TRANSFERS:
-   raise HTTPException(429,'Too many active transfers')
-  EVIDENCE_TRANSFERS[(tid,media_id)]={'kind':body.kind,'size':body.size,'sha256':body.sha256,'data':bytearray(),'next':0,'ready':False,'touched':time.monotonic()}
+ listed=db.get(EvidenceMetadata,media_id)
+ if not listed or listed.tablet_id!=tid or listed.kind!=body.kind:
+  raise HTTPException(403,'Media not registered by this device')
+ RELAY.begin(tid,media_id,{'kind':body.kind,'size':body.size,'sha256':body.sha256})
  return {'ok':True}
 
 class EvidenceChunk(BaseModel):
@@ -1452,49 +1382,43 @@ def evidence_chunk(media_id:str,body:EvidenceChunk,tid=Depends(device_guard)):
  try:raw=base64.b64decode(body.data,validate=True)
  except (ValueError,binascii.Error):raise HTTPException(422,'Invalid chunk')
  if not raw or len(raw)>49152:raise HTTPException(413,'Chunk too large')
- with EVIDENCE_LOCK:
-  row=EVIDENCE_TRANSFERS.get((tid,media_id))
-  if not row or row['ready']:raise HTTPException(404,'Transfer not active')
-  if body.index!=row['next']:raise HTTPException(409,'Unexpected chunk order')
-  if len(row['data'])+len(raw)>row['size']:raise HTTPException(413,'Payload exceeds requested size')
-  row['data'].extend(raw);row['next']+=1;row['touched']=time.monotonic()
- return {'ok':True,'next':row['next']}
+ return {'ok':True,'next':RELAY.append(tid,media_id,body.index,raw)}
 
 @app.post('/api/v1/device/evidence/{media_id}/complete')
 def evidence_complete(media_id:str,tid=Depends(device_guard)):
- with EVIDENCE_LOCK:
-  row=EVIDENCE_TRANSFERS.get((tid,media_id))
-  if not row:raise HTTPException(404,'Transfer not found')
-  if len(row['data'])!=row['size'] or hashlib.sha256(row['data']).hexdigest()!=row['sha256']:
-   EVIDENCE_TRANSFERS.pop((tid,media_id),None)
-   raise HTTPException(422,'Media verification failed')
-  row['ready']=True;row['touched']=time.monotonic()
+ row=RELAY.status(tid,media_id)
+ if not row:raise HTTPException(404,'Transfer not found')
+ data=RELAY.data(tid,media_id) or b''
+ if len(data)!=row['size'] or hashlib.sha256(data).hexdigest()!=row['sha256']:
+  RELAY.drop(tid,media_id)
+  raise HTTPException(422,'Media verification failed')
+ RELAY.mark_ready(tid,media_id)
  return {'ok':True}
 
 @app.get('/api/v1/remote/evidence/{media_id}/status')
 def evidence_status(media_id:str,ctx=Depends(remote_guard)):
- with EVIDENCE_LOCK:
-  evidence_gc()
-  row=EVIDENCE_TRANSFERS.get((ctx[0],media_id))
-  if not row:return {'state':'waiting'}
-  return {'state':'ready' if row['ready'] else 'transferring','received':len(row['data']),'size':row['size']}
+ row=RELAY.status(ctx[0],media_id)
+ if not row:return {'state':'waiting'}
+ return {'state':'ready' if row['ready'] else 'transferring','received':row['received'],'size':row['size']}
+
+def ready_media(tablet_id,media_id,kind=None):
+ row=RELAY.status(tablet_id,media_id)
+ if not row or not row['ready'] or (kind and row['kind']!=kind):return None
+ data=RELAY.data(tablet_id,media_id)
+ return None if data is None else (row['kind'],data)
 
 @app.get('/api/v1/remote/evidence/{media_id}/file')
 def evidence_file(media_id:str,ctx=Depends(remote_guard)):
- with EVIDENCE_LOCK:
-  evidence_gc()
-  row=EVIDENCE_TRANSFERS.get((ctx[0],media_id))
-  if not row or not row['ready']:raise HTTPException(404,'Media not ready')
-  media='image/jpeg' if row['kind']=='snapshot' else 'video/mp4'
-  suffix='jpg' if row['kind']=='snapshot' else 'mp4'
-  payload=bytes(row['data'])
+ found=ready_media(ctx[0],media_id)
+ if not found:raise HTTPException(404,'Media not ready')
+ kind,payload=found
+ media='image/jpeg' if kind=='snapshot' else 'video/mp4'
+ suffix='jpg' if kind=='snapshot' else 'mp4'
  return Response(payload,media_type=media,headers={'Cache-Control':'private, no-store','Content-Disposition':f'inline; filename="evidence-{media_id}.{suffix}"','X-Content-Type-Options':'nosniff'})
 
 
 # V4: Short-lived, tablet-scoped playback tickets. Content remains in short-lived
 # process memory only; originals stay on removable tablet storage.
-EVIDENCE_VIEW_TICKETS = {}
-EVIDENCE_VIEW_LOCK = threading.RLock()
 EVIDENCE_TICKET_TTL = 15*60
 
 class EvidenceTicketInput(BaseModel):
@@ -1505,21 +1429,13 @@ def remote_evidence_view_ticket(media_id: str, body: EvidenceTicketInput,
                                 ctx=Depends(remote_guard)):
     if not re.fullmatch(r"[a-f0-9]{32}v?", media_id):
         raise HTTPException(404, "Invalid media ID")
-    with EVIDENCE_LOCK:
-        evidence_gc()
-        item = EVIDENCE_TRANSFERS.get((ctx[0], media_id))
-        if not item or not item["ready"] or item["kind"] != body.kind:
-            raise HTTPException(404, "Media is not ready")
+    row = RELAY.status(ctx[0], media_id)
+    if not row or not row["ready"] or row["kind"] != body.kind:
+        raise HTTPException(404, "Media is not ready")
     ticket = secrets.token_urlsafe(36)
-    with EVIDENCE_VIEW_LOCK:
-        current = time.monotonic()
-        for k, v in list(EVIDENCE_VIEW_TICKETS.items()):
-            if current > v["expires"]:
-                EVIDENCE_VIEW_TICKETS.pop(k, None)
-        EVIDENCE_VIEW_TICKETS[digest(ticket)] = {
-            "tablet_id": ctx[0], "media_id": media_id,
-            "kind": body.kind, "expires": current + EVIDENCE_TICKET_TTL,
-        }
+    RELAY.put_blob("ticket:" + digest(ticket), b"1",
+                   {"tablet_id": ctx[0], "media_id": media_id, "kind": body.kind},
+                   EVIDENCE_TICKET_TTL)
     return {"url": f"/api/v1/media/view/{ticket}",
             "expires_in_seconds": EVIDENCE_TICKET_TTL,
             "kind": body.kind, "ready": True}
@@ -1530,16 +1446,14 @@ def remote_view_media(ticket: str, request: Request):
     # cached or shared. Validating the original bearer occurs at ticket issuance.
     if not 32 <= len(ticket) <= 96:
         raise HTTPException(404, "Media unavailable")
-    with EVIDENCE_VIEW_LOCK:
-        entry = EVIDENCE_VIEW_TICKETS.get(digest(ticket))
-        if not entry or time.monotonic() >= entry["expires"]:
-            raise HTTPException(404, "Media link expired")
-    with EVIDENCE_LOCK:
-        evidence_gc()
-        item = EVIDENCE_TRANSFERS.get((entry["tablet_id"], entry["media_id"]))
-        if not item or not item["ready"] or item["kind"] != entry["kind"]:
-            raise HTTPException(404, "Media unavailable")
-        body = bytes(item["data"])
+    found = RELAY.get_blob("ticket:" + digest(ticket))
+    if not found:
+        raise HTTPException(404, "Media link expired")
+    entry = found[0]
+    media = ready_media(entry["tablet_id"], entry["media_id"], entry["kind"])
+    if not media:
+        raise HTTPException(404, "Media unavailable")
+    body = media[1]
     total = len(body)
     media_type = "video/mp4" if entry["kind"] == "video" else "image/jpeg"
     headers = {
@@ -1598,11 +1512,8 @@ def live_packet_sync(token:str,tablet_id:str):
     "latest_command":{"id":latest.id,"status":latest.status} if latest else None,
     "latest_event":{"id":latest_event.id,"kind":latest_event.kind,"detail":latest_event.detail,"at":iso(latest_event.created_at)} if latest_event else None,
     "latest_snapshot":{"id":latest_photo.media_id,"at":iso(latest_photo.captured_at)} if latest_photo else None}
- with EVIDENCE_LOCK:
-  evidence_gc()
-  packet["transfers"]=[{"id":key[1],"state":"ready" if info["ready"] else "transferring",
-        "received":len(info["data"]),"size":info["size"]}
-        for key,info in EVIDENCE_TRANSFERS.items() if key[0]==tablet_id]
+ packet["transfers"]=[{"id":mid,"state":"ready" if info["ready"] else "transferring",
+       "received":info["received"],"size":info["size"]} for mid,info in RELAY.transfers(tablet_id)]
  return packet
 
 @app.websocket("/api/v1/remote/live")
@@ -1773,20 +1684,22 @@ def remote_driver_performance(day:str,driver:str="",tz_offset_minutes:int=330,
   "notice":"Provisional event-based score, not a validated driver safety rating; no data does not prove safe operation. Stops are GPS estimates from observed speed transitions, not calibrated stop counts."}
 
 
-DEVICE_ADMIN_AUTH_FAILURES={}
 @app.post('/api/v1/device/admin-authorize')
 def device_authorize_settings(body:Login,request:Request,tid=Depends(device_guard),db:Session=Depends(session)):
  """Validate the very same password as tablet login without opening a new session.
  Temporary settings authorization is maintained locally for two minutes.
  """
  key=(tid,body.username.strip(),request.client.host if request.client else '')
- count,previous=DEVICE_ADMIN_AUTH_FAILURES.get(key,(0,0))
- if count>=6 and time.time()-previous<300:
+ if RELAY.failures(("device-admin",)+key)>=6:
   raise HTTPException(429,'Too many attempts; retry later')
  account=db.scalar(select(Account).where(Account.tablet_id==tid,
    Account.username==body.username.strip(),Account.role=='admin',Account.enabled==True))
  if not account or not verify_pw(body.password,account):
-  DEVICE_ADMIN_AUTH_FAILURES[key]=(count+1,time.time())
+  RELAY.fail(("device-admin",)+key)
   raise HTTPException(401,'Administrator access denied')
- DEVICE_ADMIN_AUTH_FAILURES.pop(key,None)
+ RELAY.clear(("device-admin",)+key)
  return {'ok':True,'role':'admin','username':account.username}
+
+# Four-camera live view signalling (video itself never passes through this API).
+LiveSession=webrtc_module.register(app,Base=Base,session=session,device_guard=device_guard,
+  remote_guard=remote_guard,now=now,audit=remote_audit)

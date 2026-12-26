@@ -8,7 +8,7 @@ with tempfile.TemporaryDirectory() as temp:
  os.environ['LICENSE_KEY_PEPPER']='pepper_'+'p'*48
  os.environ.pop('RENDER',None)
  os.environ.pop('RENDER_SERVICE_ID',None)
- from server import app, EVIDENCE_LISTS, SessionLocal, EvidenceMetadata, DriverShiftMap, DriverSpeedSample
+ from server import app, SessionLocal, EvidenceMetadata, DriverShiftMap, DriverSpeedSample
  root={'Authorization':'Bearer '+os.environ['SUPERADMIN_TOKEN']}
  with TestClient(app) as c:
   def req(method,path,code=200,headers=None,data=None):
@@ -43,7 +43,6 @@ with tempfile.TemporaryDirectory() as temp:
   req('DELETE','/api/v1/remote/users/newdriver',headers=ah)
   media_id='f'*32
   req('POST','/api/v1/device/evidence/catalog',headers=dh,data={'items':[{'id':media_id,'kind':'snapshot','camera':4,'timestamp_ms':1766575000000,'size':300,'event':'DMS_PHONE'}]})
-  EVIDENCE_LISTS.clear()
   items=req('GET','/api/v1/remote/evidence',headers=ah)['items']
   assert len(items)==1 and items[0]['id']==media_id
   req('POST','/api/v1/remote/commands',headers=ah,data={'action':'deliver_evidence','media_id':media_id,'kind':'snapshot'})
