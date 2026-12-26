@@ -1,0 +1,22 @@
+{
+  "release": "HESHAM fleet web + tablet bridge (tested source; not production certified)",
+  "utc_generated": "2026-12-24T08:48:17.671983+00:00",
+  "automated": {
+    "backend_fleet_scoped_auth": "PASS",
+    "backend_legacy_remote_smoke": "PASS",
+    "backend_legacy_core_27_requests": "PASS",
+    "backend_snapshot_scope_and_validation": "PASS",
+    "web_js_syntax": "PASS",
+    "python_compile": "PASS",
+    "tablet_regression_static": "PASS"
+  },
+  "unverified": [
+    "Android Gradle/vendor signing/APK compile: Android SDK not available in this environment",
+    "Vendor AHD snapshot from actual 3R/VT7A hardware",
+    "Recording ON/OFF and telecom SIM calling on physical device",
+    "True live video streaming (not implemented)",
+    "Flutter mobile remote admin app (source not provided)",
+    "Production Render Postgres migrations, secure performance and 72-hour factory site pilot"
+  ],
+  "safety": "Remote commands do not override PLC safety. Industrial commissioning required."
+}
